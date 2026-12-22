@@ -4,7 +4,7 @@ const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerSta
 const play = require('play-dl');
 let scReady=false;
 async function ensureSoundCloud(){ if(scReady) return; const id=await play.getFreeClientID(); await play.setToken({soundcloud:{client_id:id}}); scReady=true; }
-async function searchSoundCloud(q){ await ensureSoundCloud(); const r=await play.search(q,{limit:1,source:{soundcloud:'tracks'}}); return r[0]?{title:r[0].name,url:r[0].url}:null; }
+async function searchSoundCloud(q){ await ensureSoundCloud(); const r=await play.search(q,{limit:1,source:{soundcloud:'tracks'}}); return r[0]?{title:r[0].name,url:r[0].permalink}:null; }
 async function resolveSong(input){
   const url=input.trim();
   if(/^https?:\/\//i.test(url)){
