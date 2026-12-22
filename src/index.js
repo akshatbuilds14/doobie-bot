@@ -83,7 +83,9 @@ async function playNext(guild, channel) {
   try {
     let stream;
     if(song.url.includes('youtube.com')||song.url.includes('youtu.be')){ stream={stream:ytStream(song.url),type:'arbitrary'}; }
-    else { let lastErr; for(const u of (song.candidates||[song.url])){ try{ await ensureSoundCloud(); stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; } } if(!stream) throw lastErr; }
+    else { let lastErr; for(const u of (song.candidates||[song.url])){ try{ await ensureSoundCloud(); stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; } }
+      if(!stream){ const yt=await play.search(song.title,{limit:1}).catch(()=>[]); if(yt[0]) stream={stream:ytStream(yt[0].url),type:'arbitrary'}; }
+      if(!stream) throw lastErr; }
     const res=createAudioResource(stream.stream,{inputType:stream.type,inlineVolume:true}); res.volume?.setVolume(1); q.player.play(res);
     channel.send(`🎶 Now playing **${song.title}** — requested by ${song.by}. Good taste, cutie 😏`);
   } catch (e) { console.error(e); channel.send('That song refused to play. Even songs play hard to get with me 😭'); playNext(guild, channel); }
