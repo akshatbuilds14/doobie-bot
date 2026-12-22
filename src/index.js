@@ -5,7 +5,8 @@ const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerSta
 console.log(generateDependencyReport());
 const play = require('play-dl');
 const { spawn } = require('child_process');
-function ytStream(url){ const proc=spawn('yt-dlp',['-f','bestaudio','-o','-','--no-playlist','--quiet',url]); proc.stderr.on('data',d=>console.error('yt-dlp:',d.toString())); return proc.stdout; }
+const fs=require('fs'), os=require('os'), path=require('path');
+function ytDownload(url){ return new Promise((resolve,reject)=>{ const file=path.join(os.tmpdir(),'doobie-'+Date.now()+'.mp3'); const proc=spawn('yt-dlp',['-x','--audio-format','mp3','--no-playlist','-o',file,url]); proc.stderr.on('data',d=>console.error('yt-dlp:',d.toString())); proc.on('close',code=>{ console.log('yt-dlp done',code,file,fs.existsSync(file)?fs.statSync(file).size:0); code===0&&fs.existsSync(file)?resolve(file):reject(new Error('yt-dlp failed '+code)); }); proc.on('error',reject); }); }
 let scReady=false;
 async function ensureSoundCloud(){ if(scReady) return; const id=await play.getFreeClientID(); await play.setToken({soundcloud:{client_id:id}}); scReady=true; }
 async function searchSoundCloud(q){ await ensureSoundCloud(); const r=await play.search(q,{limit:5,source:{soundcloud:'tracks'}}); return r[0]?{title:r[0].name,url:r[0].permalink,candidates:r.map(x=>x.permalink)}:null; }
@@ -74,7 +75,7 @@ async function playNext(guild, channel) {
   q.playing = true; q.current = song;
   try {
     let stream;
-    if(song.url.includes('youtube.com')||song.url.includes('youtu.be')){ stream={stream:ytStream(song.url),type:'arbitrary'}; }
+    if(song.url.includes('youtube.com')||song.url.includes('youtu.be')){ const f=await ytDownload(song.url); stream={stream:fs.createReadStream(f),type:'arbitrary'}; }
     else { let lastErr; for(const u of (song.candidates||[song.url])){ try{ await ensureSoundCloud(); stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; } } if(!stream) throw lastErr; }
     const res=createAudioResource(stream.stream,{inputType:stream.type,inlineVolume:true}); res.volume?.setVolume(1); q.player.play(res);
     channel.send(`🎶 Now playing **${song.title}** — requested by ${song.by}. Good taste, cutie 😏`);
