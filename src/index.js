@@ -6,7 +6,7 @@ console.log(generateDependencyReport());
 const play = require('play-dl');
 const { spawn } = require('child_process');
 const fs=require('fs'), os=require('os'), path=require('path');
-function ytStream(url){ const proc=spawn('yt-dlp',['-f','bestaudio[ext=m4a]/bestaudio','--no-playlist','--no-warnings','-o','-',url]); proc.stderr.on('data',d=>console.error('yt-dlp:',d.toString())); proc.on('error',e=>console.error(e)); return proc.stdout; }
+function ytStream(url){ const yt=spawn('yt-dlp',['-f','bestaudio[ext=m4a]/bestaudio','--no-playlist','--no-warnings','-o','-',url]); yt.stderr.on('data',d=>console.error('yt-dlp:',d.toString())); const ff=spawn(process.env.FFMPEG_PATH||'ffmpeg',['-i','pipe:0','-vn','-f','opus','-ar','48000','-ac','2','pipe:1']); yt.stdout.pipe(ff.stdin); ff.stderr.on('data',()=>{}); ff.on('error',e=>console.error(e)); return ff.stdout; }
 let scReady=false;
 async function ensureSoundCloud(){ if(scReady) return; const id=await play.getFreeClientID(); await play.setToken({soundcloud:{client_id:id}}); scReady=true; }
 async function searchSoundCloud(q){ await ensureSoundCloud(); const r=await play.search(q,{limit:5,source:{soundcloud:'tracks'}}); return r[0]?{title:r[0].name,url:r[0].permalink,candidates:r.map(x=>x.permalink)}:null; }
@@ -79,7 +79,7 @@ async function playNext(guild, channel) {
   q.playing = true; q.current = song;
   try {
     let stream;
-    if(song.url.includes('youtube.com')||song.url.includes('youtu.be')){ stream={stream:ytStream(song.url),type:'arbitrary'}; }
+    if(song.url.includes('youtube.com')||song.url.includes('youtu.be')){ stream={stream:ytStream(song.url),type:'ogg/opus'}; }
     else { let lastErr; for(const u of (song.candidates||[song.url])){ try{ await ensureSoundCloud(); stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; } } if(!stream) throw lastErr; }
     const res=createAudioResource(stream.stream,{inputType:stream.type,inlineVolume:true}); res.volume?.setVolume(1); q.player.play(res);
     channel.send(`🎶 Now playing **${song.title}** — requested by ${song.by}. Good taste, cutie 😏`);
