@@ -19,8 +19,8 @@ async function resolveSong(input){
       if(id){ const html=await fetch('https://open.spotify.com/embed/track/'+id).then(r=>r.text()).catch(()=> ''); const t=html.match(/<title[^>]*>([^<]+) \| Spotify<\/title>/)?.[1]; if(t) q=t.replace(' - ',' '); }
       if(!q){ const o=await fetch('https://open.spotify.com/oembed?url='+encodeURIComponent(url)).then(r=>r.json()).catch(()=>null); q=o?.title; }
       if(!q) throw new Error('spotify not found');
+      const found=await searchSoundCloud(q); if(found) return {...found,title:q.split(',')[0]};
       const yt=await play.search(q+' official audio',{limit:5}); const pickYt=yt.find(v=>/official|audio|lyric/i.test(v.title))||yt[0]; if(pickYt) return {title:pickYt.title,url:pickYt.url};
-      const found=await searchSoundCloud(q); if(found) return found;
       throw new Error('spotify not found');
     }
     if(url.includes('soundcloud.com')){ await ensureSoundCloud(); const info=await play.soundcloud(url); return {title:info.name,url}; }
@@ -31,8 +31,8 @@ async function resolveSong(input){
     }
     return {title:'Link',url};
   }
-  const yt=await play.search(url,{limit:1}); if(yt[0]) return {title:yt[0].title,url:yt[0].url};
   const found=await searchSoundCloud(url); if(found) return found;
+  const yt=await play.search(url,{limit:1}); if(yt[0]) return {title:yt[0].title,url:yt[0].url};
   return null;
 }
 
