@@ -1,4 +1,6 @@
 require('dotenv').config();
+process.on('unhandledRejection',e=>console.error('unhandled',e?.message||e));
+process.on('uncaughtException',e=>console.error('uncaught',e?.message||e));
 try{ process.env.FFMPEG_PATH=require('ffmpeg-static'); }catch(e){}
 const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus, getVoiceConnection, generateDependencyReport, entersState, VoiceConnectionStatus } = require('@discordjs/voice');
