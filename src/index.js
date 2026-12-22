@@ -11,6 +11,10 @@ const fs=require('fs'), os=require('os'), path=require('path');
 function ytStream(url){ const yt=spawn('yt-dlp',['-f','bestaudio[ext=m4a]/bestaudio','--no-playlist','--no-warnings','--extractor-args','youtube:player_client=android_vr,web_safari','-o','-',url]); yt.stderr.on('data',d=>console.error('yt-dlp:',d.toString())); yt.on('error',e=>console.error(e)); return yt.stdout; }
 let scReady=false;
 async function ensureSoundCloud(){ if(scReady) return; const id=await play.getFreeClientID(); await play.setToken({soundcloud:{client_id:id}}); scReady=true; }
+async function searchSaavn(q){ try{ const r=await fetch('https://www.jiosaavn.com/api.php?__call=autocomplete.get&_format=json&_marker=0&cc=in&query='+encodeURIComponent(q)).then(x=>x.json()); const s=r.songs?.data?.[0]; if(!s) return null;
+  const d=await fetch('https://www.jiosaavn.com/api.php?__call=song.getDetails&cc=in&_format=json&pids='+s.id).then(x=>x.json()); const enc=d[s.id]?.encrypted_media_url; if(!enc) return null;
+  const forge=require('node-forge'); const dec=forge.cipher.createDecipher('DES-ECB','38346591'); dec.start({iv:''}); dec.update(forge.util.createBuffer(forge.util.decode64(enc))); dec.finish(); let url=dec.output.toString().replace('_96.mp4','_320.mp4');
+  return {title:s.title+' - '+(s.more_info?.primary_artists||''),url,saavn:true}; }catch(e){ return null; } }
 async function searchSoundCloud(q){ await ensureSoundCloud(); let all=await play.search(q,{limit:10,source:{soundcloud:'tracks'}}); let r=all.filter(x=>(x.durationInSec||0)>60); if(!r.length){ const r2=await play.search(q.split(' ').slice(0,4).join(' '),{limit:10,source:{soundcloud:'tracks'}}); r=r2.filter(x=>(x.durationInSec||0)>60); if(!r.length) r=all.length?all:r2; } return r[0]?{title:r[0].name,url:r[0].permalink,candidates:r.map(x=>x.permalink)}:null; }
 async function resolveSong(input){
   const url=input.trim();
@@ -21,6 +25,7 @@ async function resolveSong(input){
       if(id){ const html=await fetch('https://open.spotify.com/embed/track/'+id).then(r=>r.text()).catch(()=> ''); const t=html.match(/<title[^>]*>([^<]+) \| Spotify<\/title>/)?.[1]; if(t) q=t.replace(' - ',' '); }
       if(!q){ const o=await fetch('https://open.spotify.com/oembed?url='+encodeURIComponent(url)).then(r=>r.json()).catch(()=>null); q=o?.title; }
       if(!q) throw new Error('spotify not found');
+      const sv=await searchSaavn(q); if(sv) return sv;
       const found=await searchSoundCloud(q); if(found) return {...found,title:q.split(',')[0]};
       const yt=await play.search(q+' official audio',{limit:5}); const pickYt=yt.find(v=>/official|audio|lyric/i.test(v.title))||yt[0]; if(pickYt) return {title:pickYt.title,url:pickYt.url};
       throw new Error('spotify not found');
@@ -33,6 +38,7 @@ async function resolveSong(input){
     }
     return {title:'Link',url};
   }
+  const sv=await searchSaavn(url); if(sv) return sv;
   const found=await searchSoundCloud(url); if(found) return found;
   const yt=await play.search(url,{limit:1}); if(yt[0]) return {title:yt[0].title,url:yt[0].url};
   return null;
@@ -82,7 +88,8 @@ async function playNext(guild, channel) {
   q.playing = true; q.current = song;
   try {
     let stream;
-    if(song.url.includes('youtube.com')||song.url.includes('youtu.be')){ stream={stream:ytStream(song.url),type:'arbitrary'}; }
+    if(song.saavn){ const r=await fetch(song.url); stream={stream:r.body,type:'arbitrary'}; }
+    else if(song.url.includes('youtube.com')||song.url.includes('youtu.be')){ stream={stream:ytStream(song.url),type:'arbitrary'}; }
     else { let lastErr; for(const u of (song.candidates||[song.url])){ try{ await ensureSoundCloud(); stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; } }
       if(!stream){ const yt=await play.search(song.title,{limit:1}).catch(()=>[]); if(yt[0]) stream={stream:ytStream(yt[0].url),type:'arbitrary'}; }
       if(!stream) throw lastErr; }
