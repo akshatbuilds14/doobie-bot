@@ -6,7 +6,7 @@ console.log(generateDependencyReport());
 const play = require('play-dl');
 const { spawn } = require('child_process');
 const fs=require('fs'), os=require('os'), path=require('path');
-function ytDownload(url){ return new Promise((resolve,reject)=>{ const file=path.join(os.tmpdir(),'doobie-'+Date.now()+'.mp3'); const proc=spawn('yt-dlp',['-x','--audio-format','mp3','--no-playlist','-o',file,url]); proc.stderr.on('data',d=>console.error('yt-dlp:',d.toString())); proc.on('close',code=>{ console.log('yt-dlp done',code,file,fs.existsSync(file)?fs.statSync(file).size:0); code===0&&fs.existsSync(file)?resolve(file):reject(new Error('yt-dlp failed '+code)); }); proc.on('error',reject); }); }
+function ytStream(url){ const proc=spawn('yt-dlp',['-f','bestaudio[ext=m4a]/bestaudio','--no-playlist','--no-warnings','-o','-',url]); proc.stderr.on('data',d=>console.error('yt-dlp:',d.toString())); proc.on('error',e=>console.error(e)); return proc.stdout; }
 let scReady=false;
 async function ensureSoundCloud(){ if(scReady) return; const id=await play.getFreeClientID(); await play.setToken({soundcloud:{client_id:id}}); scReady=true; }
 async function searchSoundCloud(q){ await ensureSoundCloud(); const r=await play.search(q,{limit:5,source:{soundcloud:'tracks'}}); return r[0]?{title:r[0].name,url:r[0].permalink,candidates:r.map(x=>x.permalink)}:null; }
@@ -14,8 +14,12 @@ async function resolveSong(input){
   const url=input.trim();
   if(/^https?:\/\//i.test(url)){
     if(url.includes('open.spotify.com')){
-      const sp=await play.spotify(url); const q=`${sp.name} ${sp.artists?.map(a=>a.name).join(' ')||''}`;
-      const found=await searchSoundCloud(q); if(found) return {...found,title:sp.name};
+      let q=null;
+      try{ const sp=await play.spotify(url); q=`${sp.name} ${sp.artists?.map(a=>a.name).join(' ')||''}`; }catch(e){}
+      if(!q){ const o=await fetch('https://open.spotify.com/oembed?url='+encodeURIComponent(url)).then(r=>r.json()).catch(()=>null); q=o?.title; }
+      if(!q) throw new Error('spotify not found');
+      const yt=await play.search(q,{limit:1}); if(yt[0]) return {title:yt[0].title,url:yt[0].url};
+      const found=await searchSoundCloud(q); if(found) return found;
       throw new Error('spotify not found');
     }
     if(url.includes('soundcloud.com')){ await ensureSoundCloud(); const info=await play.soundcloud(url); return {title:info.name,url}; }
@@ -75,7 +79,7 @@ async function playNext(guild, channel) {
   q.playing = true; q.current = song;
   try {
     let stream;
-    if(song.url.includes('youtube.com')||song.url.includes('youtu.be')){ const f=await ytDownload(song.url); stream={stream:fs.createReadStream(f),type:'arbitrary'}; }
+    if(song.url.includes('youtube.com')||song.url.includes('youtu.be')){ stream={stream:ytStream(song.url),type:'arbitrary'}; }
     else { let lastErr; for(const u of (song.candidates||[song.url])){ try{ await ensureSoundCloud(); stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; } } if(!stream) throw lastErr; }
     const res=createAudioResource(stream.stream,{inputType:stream.type,inlineVolume:true}); res.volume?.setVolume(1); q.player.play(res);
     channel.send(`🎶 Now playing **${song.title}** — requested by ${song.by}. Good taste, cutie 😏`);
