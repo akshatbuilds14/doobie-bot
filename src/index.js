@@ -1,4 +1,5 @@
 require('dotenv').config();
+try{ process.env.FFMPEG_PATH=require('ffmpeg-static'); }catch(e){}
 const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus, getVoiceConnection } = require('@discordjs/voice');
 const play = require('play-dl');
@@ -73,7 +74,7 @@ async function playNext(guild, channel) {
     for(const u of (song.candidates||[song.url])){ try{ await ensureSoundCloud(); stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; } }
     if(!stream){ const alt=await searchSoundCloud(song.title); if(alt) for(const u of alt.candidates){ try{ stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; await ensureSoundCloud(); } } }
     if(!stream) throw lastErr;
-    q.player.play(createAudioResource(stream.stream, { inputType: stream.type }));
+    const res=createAudioResource(stream.stream,{inputType:stream.type,inlineVolume:true}); res.volume?.setVolume(1); q.player.play(res);
     channel.send(`🎶 Now playing **${song.title}** — requested by ${song.by}. Good taste, cutie 😏`);
   } catch (e) { console.error(e); channel.send('That song refused to play. Even songs play hard to get with me 😭'); playNext(guild, channel); }
 }
