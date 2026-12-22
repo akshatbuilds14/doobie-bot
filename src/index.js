@@ -3,6 +3,8 @@ try{ process.env.FFMPEG_PATH=require('ffmpeg-static'); }catch(e){}
 const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus, getVoiceConnection } = require('@discordjs/voice');
 const play = require('play-dl');
+const { spawn } = require('child_process');
+function ytStream(url){ const proc=spawn('yt-dlp',['-f','bestaudio','-o','-','--no-playlist','--quiet',url]); proc.stderr.on('data',d=>console.error('yt-dlp:',d.toString())); return proc.stdout; }
 let scReady=false;
 async function ensureSoundCloud(){ if(scReady) return; const id=await play.getFreeClientID(); await play.setToken({soundcloud:{client_id:id}}); scReady=true; }
 async function searchSoundCloud(q){ await ensureSoundCloud(); const r=await play.search(q,{limit:5,source:{soundcloud:'tracks'}}); return r[0]?{title:r[0].name,url:r[0].permalink,candidates:r.map(x=>x.permalink)}:null; }
@@ -22,8 +24,8 @@ async function resolveSong(input){
     }
     return {title:'Link',url};
   }
-  const found=await searchSoundCloud(url); if(found) return found;
   const yt=await play.search(url,{limit:1}); if(yt[0]) return {title:yt[0].title,url:yt[0].url};
+  const found=await searchSoundCloud(url); if(found) return found;
   return null;
 }
 
@@ -70,10 +72,9 @@ async function playNext(guild, channel) {
   if (!song) { q.playing = false; return channel.send('Queue finished. Someone play something, I get lonely 🥺'); }
   q.playing = true; q.current = song;
   try {
-    let stream, lastErr;
-    for(const u of (song.candidates||[song.url])){ try{ await ensureSoundCloud(); stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; } }
-    if(!stream){ const alt=await searchSoundCloud(song.title); if(alt) for(const u of alt.candidates){ try{ stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; await ensureSoundCloud(); } } }
-    if(!stream) throw lastErr;
+    let stream;
+    if(song.url.includes('youtube.com')||song.url.includes('youtu.be')){ stream={stream:ytStream(song.url),type:'arbitrary'}; }
+    else { let lastErr; for(const u of (song.candidates||[song.url])){ try{ await ensureSoundCloud(); stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; } } if(!stream) throw lastErr; }
     const res=createAudioResource(stream.stream,{inputType:stream.type,inlineVolume:true}); res.volume?.setVolume(1); q.player.play(res);
     channel.send(`🎶 Now playing **${song.title}** — requested by ${song.by}. Good taste, cutie 😏`);
   } catch (e) { console.error(e); channel.send('That song refused to play. Even songs play hard to get with me 😭'); playNext(guild, channel); }
@@ -152,7 +153,7 @@ client.on('messageCreate', async msg => {
     if (cmd === 'skip') { getQueue(msg.guild).player.stop(); return msg.reply('Skipped. Next banger please 🔥'); }
     if (cmd === 'pause') { getQueue(msg.guild).player.pause(); return msg.reply('Paused ⏸️'); }
     if (cmd === 'resume') { getQueue(msg.guild).player.unpause(); return msg.reply('Resumed ▶️'); }
-    if (cmd === 'stop') { const q = getQueue(msg.guild); q.songs = []; q.player.stop(); getVoiceConnection(msg.guild.id)?.destroy(); return msg.reply('Music stopped. I will miss your voice channel 🥺'); }
+    if (cmd === 'stop' || cmd === 'disconnect' || cmd === 'leave') { const q = getQueue(msg.guild); q.songs = []; q.player.stop(); getVoiceConnection(msg.guild.id)?.destroy(); return msg.reply('Music stopped. I will miss your voice channel 🥺'); }
     if (cmd === 'queue') { const q = getQueue(msg.guild); return msg.reply(q.songs.length ? q.songs.map((s,i)=>`${i+1}. ${s.title}`).join('\n') : 'Queue is empty. Play something!'); }
     if (cmd === 'coinflip') return msg.reply(`🪙 **${Math.random() < .5 ? 'Heads' : 'Tails'}!**`);
     if (cmd === 'dice') return msg.reply(`🎲 You rolled **${1 + Math.floor(Math.random()*6)}**`);
