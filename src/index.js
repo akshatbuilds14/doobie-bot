@@ -4,7 +4,7 @@ const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerSta
 const play = require('play-dl');
 let scReady=false;
 async function ensureSoundCloud(){ if(scReady) return; const id=await play.getFreeClientID(); await play.setToken({soundcloud:{client_id:id}}); scReady=true; }
-async function searchSoundCloud(q){ await ensureSoundCloud(); const r=await play.search(q,{limit:1,source:{soundcloud:'tracks'}}); return r[0]?{title:r[0].name,url:r[0].permalink}:null; }
+async function searchSoundCloud(q){ await ensureSoundCloud(); const r=await play.search(q,{limit:5,source:{soundcloud:'tracks'}}); return r[0]?{title:r[0].name,url:r[0].permalink,candidates:r.map(x=>x.permalink)}:null; }
 async function resolveSong(input){
   const url=input.trim();
   if(/^https?:\/\//i.test(url)){
@@ -69,9 +69,10 @@ async function playNext(guild, channel) {
   if (!song) { q.playing = false; return channel.send('Queue finished. Someone play something, I get lonely 🥺'); }
   q.playing = true; q.current = song;
   try {
-    let stream;
-    try{ stream = await play.stream(song.url); }
-    catch(e){ const alt=await searchSoundCloud(song.title); if(!alt) throw e; stream=await play.stream(alt.url); }
+    let stream, lastErr;
+    for(const u of (song.candidates||[song.url])){ try{ await ensureSoundCloud(); stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; } }
+    if(!stream){ const alt=await searchSoundCloud(song.title); if(alt) for(const u of alt.candidates){ try{ stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; await ensureSoundCloud(); } } }
+    if(!stream) throw lastErr;
     q.player.play(createAudioResource(stream.stream, { inputType: stream.type }));
     channel.send(`🎶 Now playing **${song.title}** — requested by ${song.by}. Good taste, cutie 😏`);
   } catch (e) { console.error(e); channel.send('That song refused to play. Even songs play hard to get with me 😭'); playNext(guild, channel); }
@@ -139,7 +140,7 @@ client.on('messageCreate', async msg => {
       await msg.reply(`Searching **${arg}** for you, ${name}... 💙`);
       let resolved; try{ resolved=await resolveSong(arg); }catch(e){ console.error(e); return msg.channel.send('That link refused to play 😭 Try song name instead.'); }
       if (!resolved) return msg.channel.send('No song found. Your taste is too unique 😭');
-      const song = { title: resolved.title, url: resolved.url, by: name };
+      const song = { title: resolved.title, url: resolved.url, candidates: resolved.candidates||[resolved.url], by: name };
       const q = getQueue(msg.guild); q.songs.push(song);
       let conn = getVoiceConnection(msg.guild.id);
       if (!conn) { conn = joinVoiceChannel({ channelId: vc.id, guildId: msg.guild.id, adapterCreator: msg.guild.voiceAdapterCreator }); conn.subscribe(q.player);
