@@ -1,7 +1,8 @@
 require('dotenv').config();
 try{ process.env.FFMPEG_PATH=require('ffmpeg-static'); }catch(e){}
 const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
-const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus, getVoiceConnection } = require('@discordjs/voice');
+const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus, getVoiceConnection, generateDependencyReport, entersState, VoiceConnectionStatus } = require('@discordjs/voice');
+console.log(generateDependencyReport());
 const play = require('play-dl');
 const { spawn } = require('child_process');
 function ytStream(url){ const proc=spawn('yt-dlp',['-f','bestaudio','-o','-','--no-playlist','--quiet',url]); proc.stderr.on('data',d=>console.error('yt-dlp:',d.toString())); return proc.stdout; }
@@ -145,7 +146,7 @@ client.on('messageCreate', async msg => {
       const song = { title: resolved.title, url: resolved.url, candidates: resolved.candidates||[resolved.url], by: name };
       const q = getQueue(msg.guild); q.songs.push(song);
       let conn = getVoiceConnection(msg.guild.id);
-      if (!conn) { conn = joinVoiceChannel({ channelId: vc.id, guildId: msg.guild.id, adapterCreator: msg.guild.voiceAdapterCreator }); conn.subscribe(q.player);
+      if (!conn) { conn = joinVoiceChannel({ channelId: vc.id, guildId: msg.guild.id, adapterCreator: msg.guild.voiceAdapterCreator, selfDeaf:false, selfMute:false }); conn.subscribe(q.player); q.player.on('error',e=>console.error('player error',e)); conn.on('error',e=>console.error('conn error',e));
         q.player.on(AudioPlayerStatus.Idle, () => playNext(msg.guild, msg.channel)); }
       if (!q.playing) playNext(msg.guild, msg.channel); else msg.channel.send(`Added to queue: **${song.title}** 🎶`);
       return;
