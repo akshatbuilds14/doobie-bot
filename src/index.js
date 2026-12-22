@@ -11,7 +11,7 @@ const fs=require('fs'), os=require('os'), path=require('path');
 function ytStream(url){ const yt=spawn('yt-dlp',['-f','bestaudio[ext=m4a]/bestaudio','--no-playlist','--no-warnings','--extractor-args','youtube:player_client=android_vr,web_safari','-o','-',url]); yt.stderr.on('data',d=>console.error('yt-dlp:',d.toString())); yt.on('error',e=>console.error(e)); return yt.stdout; }
 let scReady=false;
 async function ensureSoundCloud(){ if(scReady) return; const id=await play.getFreeClientID(); await play.setToken({soundcloud:{client_id:id}}); scReady=true; }
-async function searchSoundCloud(q){ await ensureSoundCloud(); let r=await play.search(q,{limit:10,source:{soundcloud:'tracks'}}); r=r.filter(x=>(x.durationInSec||0)>60); if(!r.length){ const r2=await play.search(q.split(' ').slice(0,4).join(' '),{limit:10,source:{soundcloud:'tracks'}}); r=r2.filter(x=>(x.durationInSec||0)>60); } return r[0]?{title:r[0].name,url:r[0].permalink,candidates:r.map(x=>x.permalink)}:null; }
+async function searchSoundCloud(q){ await ensureSoundCloud(); let all=await play.search(q,{limit:10,source:{soundcloud:'tracks'}}); let r=all.filter(x=>(x.durationInSec||0)>60); if(!r.length){ const r2=await play.search(q.split(' ').slice(0,4).join(' '),{limit:10,source:{soundcloud:'tracks'}}); r=r2.filter(x=>(x.durationInSec||0)>60); if(!r.length) r=all.length?all:r2; } return r[0]?{title:r[0].name,url:r[0].permalink,candidates:r.map(x=>x.permalink)}:null; }
 async function resolveSong(input){
   const url=input.trim();
   if(/^https?:\/\//i.test(url)){
