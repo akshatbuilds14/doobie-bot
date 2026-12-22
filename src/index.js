@@ -18,7 +18,7 @@ async function resolveSong(input){
       try{ const sp=await play.spotify(url); q=`${sp.name} ${sp.artists?.map(a=>a.name).join(' ')||''}`; }catch(e){}
       if(!q){ const o=await fetch('https://open.spotify.com/oembed?url='+encodeURIComponent(url)).then(r=>r.json()).catch(()=>null); q=o?.title; }
       if(!q) throw new Error('spotify not found');
-      const yt=await play.search(q,{limit:1}); if(yt[0]) return {title:yt[0].title,url:yt[0].url};
+      const yt=await play.search(q+' official audio',{limit:5}); const pickYt=yt.find(v=>/official|audio|lyric/i.test(v.title))||yt[0]; if(pickYt) return {title:pickYt.title,url:pickYt.url};
       const found=await searchSoundCloud(q); if(found) return found;
       throw new Error('spotify not found');
     }
