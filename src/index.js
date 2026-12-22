@@ -2,6 +2,29 @@ require('dotenv').config();
 const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus, getVoiceConnection } = require('@discordjs/voice');
 const play = require('play-dl');
+let scReady=false;
+async function ensureSoundCloud(){ if(scReady) return; const id=await play.getFreeClientID(); await play.setToken({soundcloud:{client_id:id}}); scReady=true; }
+async function searchSoundCloud(q){ await ensureSoundCloud(); const r=await play.search(q,{limit:1,source:{soundcloud:'tracks'}}); return r[0]?{title:r[0].name,url:r[0].url}:null; }
+async function resolveSong(input){
+  const url=input.trim();
+  if(/^https?:\/\//i.test(url)){
+    if(url.includes('open.spotify.com')){
+      const sp=await play.spotify(url); const q=`${sp.name} ${sp.artists?.map(a=>a.name).join(' ')||''}`;
+      const found=await searchSoundCloud(q); if(found) return {...found,title:sp.name};
+      throw new Error('spotify not found');
+    }
+    if(url.includes('soundcloud.com')){ await ensureSoundCloud(); const info=await play.soundcloud(url); return {title:info.name,url}; }
+    if(url.includes('youtube.com')||url.includes('youtu.be')){
+      try{ const info=await play.video_basic_info(url); return {title:info.video_details.title,url}; }
+      catch(e){ const o=await fetch('https://www.youtube.com/oembed?format=json&url='+encodeURIComponent(url)).then(r=>r.json()).catch(()=>null);
+        if(o?.title){ const found=await searchSoundCloud(o.title); if(found) return {...found,title:o.title}; } throw e; }
+    }
+    return {title:'Link',url};
+  }
+  const found=await searchSoundCloud(url); if(found) return found;
+  const yt=await play.search(url,{limit:1}); if(yt[0]) return {title:yt[0].title,url:yt[0].url};
+  return null;
+}
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.GuildMembers] });
 const queues = new Map();
@@ -46,7 +69,9 @@ async function playNext(guild, channel) {
   if (!song) { q.playing = false; return channel.send('Queue finished. Someone play something, I get lonely 🥺'); }
   q.playing = true; q.current = song;
   try {
-    const stream = await play.stream(song.url);
+    let stream;
+    try{ stream = await play.stream(song.url); }
+    catch(e){ const alt=await searchSoundCloud(song.title); if(!alt) throw e; stream=await play.stream(alt.url); }
     q.player.play(createAudioResource(stream.stream, { inputType: stream.type }));
     channel.send(`🎶 Now playing **${song.title}** — requested by ${song.by}. Good taste, cutie 😏`);
   } catch (e) { console.error(e); channel.send('That song refused to play. Even songs play hard to get with me 😭'); playNext(guild, channel); }
@@ -84,7 +109,7 @@ client.on('messageCreate', async msg => {
       const e = new EmbedBuilder().setColor(0x1a73e8).setTitle('💘 Doobie — your flirty savage bot')
         .setDescription('Made by Akshat Ojha')
         .addFields(
-          { name: '🎵 Music', value: '`!play <song>` `!skip` `!stop` `!queue` `!pause` `!resume`' },
+          { name: '🎵 Music', value: '`!play <song or Spotify/YouTube/SoundCloud link>` `!skip` `!stop` `!queue` `!pause` `!resume`' },
           { name: '🌦️ Weather', value: '`!weather <city>`' },
           { name: '💬 Talk', value: 'Say `hi doobie`, `doobie I love you`, or roast me and see 😏' },
           { name: '🎮 Games', value: '`!coinflip` `!dice` `!rps rock/paper/scissors` `!8ball <question>` `!guess`' },
@@ -112,9 +137,9 @@ client.on('messageCreate', async msg => {
       if (!vc) return msg.reply('Join a voice channel first, then I will sing for you 🎤😏');
       if (!arg) return msg.reply('Song name? Example: `!play kesariya`');
       await msg.reply(`Searching **${arg}** for you, ${name}... 💙`);
-      const results = await play.search(arg, { limit: 1 });
-      if (!results.length) return msg.channel.send('No song found. Your taste is too unique 😭');
-      const song = { title: results[0].title, url: results[0].url, by: name };
+      let resolved; try{ resolved=await resolveSong(arg); }catch(e){ console.error(e); return msg.channel.send('That link refused to play 😭 Try song name instead.'); }
+      if (!resolved) return msg.channel.send('No song found. Your taste is too unique 😭');
+      const song = { title: resolved.title, url: resolved.url, by: name };
       const q = getQueue(msg.guild); q.songs.push(song);
       let conn = getVoiceConnection(msg.guild.id);
       if (!conn) { conn = joinVoiceChannel({ channelId: vc.id, guildId: msg.guild.id, adapterCreator: msg.guild.voiceAdapterCreator }); conn.subscribe(q.player);
