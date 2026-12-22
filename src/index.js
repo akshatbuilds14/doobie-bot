@@ -15,7 +15,8 @@ async function resolveSong(input){
   if(/^https?:\/\//i.test(url)){
     if(url.includes('open.spotify.com')){
       let q=null;
-      try{ const sp=await play.spotify(url); q=`${sp.name} ${sp.artists?.map(a=>a.name).join(' ')||''}`; }catch(e){}
+      const id=url.match(/track\/([A-Za-z0-9]+)/)?.[1];
+      if(id){ const html=await fetch('https://open.spotify.com/embed/track/'+id).then(r=>r.text()).catch(()=> ''); const t=html.match(/<title>([^<]+) \| Spotify<\/title>/)?.[1]; if(t) q=t.replace(' - ',' '); }
       if(!q){ const o=await fetch('https://open.spotify.com/oembed?url='+encodeURIComponent(url)).then(r=>r.json()).catch(()=>null); q=o?.title; }
       if(!q) throw new Error('spotify not found');
       const yt=await play.search(q+' official audio',{limit:5}); const pickYt=yt.find(v=>/official|audio|lyric/i.test(v.title))||yt[0]; if(pickYt) return {title:pickYt.title,url:pickYt.url};
