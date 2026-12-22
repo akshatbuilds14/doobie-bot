@@ -3,7 +3,7 @@ process.on('unhandledRejection',e=>console.error('unhandled',e?.message||e));
 process.on('uncaughtException',e=>console.error('uncaught',e?.message||e));
 try{ process.env.FFMPEG_PATH=require('ffmpeg-static'); }catch(e){}
 const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
-const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus, getVoiceConnection, generateDependencyReport, entersState, VoiceConnectionStatus } = require('@discordjs/voice');
+const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus, getVoiceConnection, generateDependencyReport, entersState, VoiceConnectionStatus, NoSubscriberBehavior } = require('@discordjs/voice');
 console.log(generateDependencyReport());
 const play = require('play-dl');
 const { spawn } = require('child_process');
@@ -72,7 +72,7 @@ async function weather(city) {
 const codeText = c => ({0:'Clear sky ☀️',1:'Mostly clear 🌤️',2:'Partly cloudy ⛅',3:'Overcast ☁️',45:'Fog 🌫️',51:'Light drizzle 🌦️',61:'Rain 🌧️',63:'Rain 🌧️',65:'Heavy rain 🌧️',71:'Snow ❄️',80:'Showers 🌦️',95:'Thunderstorm ⛈️'}[c] || 'Weather 🌦️');
 
 function getQueue(guild) {
-  if (!queues.has(guild.id)) queues.set(guild.id, { songs: [], player: createAudioPlayer(), playing: false });
+  if (!queues.has(guild.id)) queues.set(guild.id, { songs: [], player: createAudioPlayer({behaviors:{noSubscriber:NoSubscriberBehavior.Play}}), playing: false });
   return queues.get(guild.id);
 }
 async function playNext(guild, channel) {
