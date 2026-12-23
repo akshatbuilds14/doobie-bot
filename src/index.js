@@ -1,7 +1,9 @@
 require('dotenv').config();
 process.on('unhandledRejection',e=>console.error('unhandled',e?.message||e));
 process.on('uncaughtException',e=>console.error('uncaught',e?.message||e));
-try{ process.env.FFMPEG_PATH=require('ffmpeg-static'); }catch(e){}
+// prism-media finds ffmpeg itself (ffmpeg-static first, then system ffmpeg).
+// Do NOT pass stream URLs to ffmpeg directly: the ffmpeg-static build segfaults
+// on HTTPS input. Always pipe bytes via stdin.
 const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus, getVoiceConnection, generateDependencyReport, entersState, VoiceConnectionStatus, NoSubscriberBehavior } = require('@discordjs/voice');
 console.log(generateDependencyReport());
@@ -9,9 +11,9 @@ const play = require('play-dl');
 const crypto = require('crypto');
 const { Readable } = require('stream');
 // ACLClouds DNS is flaky (EAI_AGAIN) — retry network calls instead of failing the song.
-async function fetchRetry(url, tries=3){ let lastErr; for(let i=0;i<tries;i++){ try{ return await fetch(url); }catch(e){ lastErr=e; console.error('fetch retry',i+1,e.code||e.message); await new Promise(r=>setTimeout(r,600*(i+1))); } } throw lastErr; }
-let scReady=false;
-async function ensureSoundCloud(){ if(scReady) return; const id=await play.getFreeClientID(); await play.setToken({soundcloud:{client_id:id}}); scReady=true; }
+async function fetchRetry(url, tries=3, opts){ let lastErr; for(let i=0;i<tries;i++){ try{ return await fetch(url, opts); }catch(e){ lastErr=e; console.error('fetch retry',i+1,e.code||e.message); await new Promise(r=>setTimeout(r,600*(i+1))); } } throw lastErr; }
+let scReady=false, scClientId=null;
+async function ensureSoundCloud(){ if(scReady) return scClientId; scClientId=await play.getFreeClientID(); await play.setToken({soundcloud:{client_id:scClientId}}); scReady=true; return scClientId; }
 const decodeEntities=s=>String(s||'').replace(/&amp;/g,'&').replace(/&quot;/g,'"').replace(/&#0?39;|&apos;/g,"'").replace(/&lt;/g,'<').replace(/&gt;/g,'>');
 async function searchSaavn(q){ try{
   // search.getResults ranks far better than autocomplete (autocomplete gave a 1996
@@ -114,12 +116,13 @@ const codeText = c => ({0:'Clear sky ☀️',1:'Mostly clear 🌤️',2:'Partly 
 function getQueue(guild) {
   if (!queues.has(guild.id)) {
     const q = { songs: [], player: createAudioPlayer({behaviors:{noSubscriber:NoSubscriberBehavior.Play}}), playing: false, current: null, guild, channel: null };
+    q.player.on('stateChange', (o,n)=>console.log('player', o.status, '->', n.status));
     q.player.on('error', e => { console.error('player error', e.message);
-      const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; q.current=null;
+      const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; clearInterval(cur.watchdog); q.current=null;
       if (!cur.intentional && cur.sourceIdx+1 < cur.song.sources.length) attemptSource(q, cur.song, cur.sourceIdx+1);
       else playNext(q.guild, q.channel); });
     q.player.on(AudioPlayerStatus.Idle, () => {
-      const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; q.current=null;
+      const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; clearInterval(cur.watchdog); q.current=null;
       const playedSec=(Date.now()-cur.startedAt)/1000;
       const endedEarly = !cur.intentional && playedSec < 20 && (!cur.song.duration || playedSec < cur.song.duration-15);
       console.log('idle after',Math.round(playedSec),'s source',cur.song.sources[cur.sourceIdx]?.type,'early',endedEarly);
@@ -129,28 +132,92 @@ function getQueue(guild) {
   }
   return queues.get(guild.id);
 }
+const CDN_HEADERS = { 'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36', 'Referer':'https://www.jiosaavn.com/' };
+// Fetch a stream and prove bytes actually flow before handing it to the player.
+// A CDN that accepts the connection but stalls (geo/IP throttling on the host)
+// otherwise looks exactly like "Now playing" with silence forever.
+async function fetchStreamChecked(url, timeoutMs=8000){
+  const ac=new AbortController();
+  const timer=setTimeout(()=>ac.abort(), timeoutMs);
+  let r;
+  try { r=await fetch(url,{headers:CDN_HEADERS, signal:ac.signal}); }
+  finally { /* keep timer until first chunk */ }
+  if (!r.ok || !r.body) { clearTimeout(timer); throw new Error('stream http '+r.status); }
+  const reader=r.body.getReader();
+  let first;
+  try { first=await reader.read(); }
+  catch(e){ clearTimeout(timer); throw new Error('stream stalled before first byte: '+(e.code||e.message)); }
+  clearTimeout(timer);
+  if (first.done || !first.value?.length) throw new Error('stream empty');
+  console.log('stream first chunk', first.value.length, 'bytes from', new URL(url).host);
+  async function* gen(){ yield Buffer.from(first.value);
+    for(;;){ const {done,value}=await reader.read(); if(done) break; yield Buffer.from(value); } }
+  return Readable.from(gen());
+}
+async function soundCloudStream(permalink){
+  // play-dl's stream() 404s now: SoundCloud only offers HLS AAC transcodings.
+  // Fetch the playlist ourselves and pipe init+media segments into ffmpeg.
+  const cid=await ensureSoundCloud();
+  const info=await play.soundcloud(permalink);
+  const fmt=(info.formats||[]).find(f=>f.preset==='aac_160k') || (info.formats||[]).find(f=>f.preset==='aac_96k') || (info.formats||[])[0];
+  if (!fmt) throw new Error('soundcloud no formats');
+  const j=await fetchRetry(fmt.url+'?client_id='+cid).then(x=>x.json());
+  if (!j.url) throw new Error('soundcloud no playlist url');
+  const pl=await fetchRetry(j.url).then(x=>x.text());
+  const lines=pl.split('\n').map(s=>s.trim()).filter(Boolean);
+  const segUrls=[];
+  const mapLine=lines.find(l=>l.startsWith('#EXT-X-MAP'));
+  if (mapLine) { const m=mapLine.match(/URI="([^"]+)"/); if (m) segUrls.push(new URL(m[1], j.url).href); }
+  for (const l of lines) if (!l.startsWith('#')) segUrls.push(new URL(l, j.url).href);
+  if (!segUrls.length) throw new Error('soundcloud playlist empty');
+  // Prove the first segment flows before committing to this source.
+  const firstSeg=await fetchStreamChecked(segUrls[0]);
+  async function* gen(){ yield* firstSeg;
+    for (const u of segUrls.slice(1)) { const resp=await fetchRetry(u); if (resp.ok && resp.body) yield Buffer.from(await resp.arrayBuffer()); } }
+  return {stream:Readable.from(gen()), type:'arbitrary'};
+}
 async function streamForSource(src){
   if (src.type==='saavn' || src.type==='direct') {
-    let url=src.url;
-    for (let i=0;i<3;i++) { const r=await fetchRetry(url);
-      if (r.ok && r.body) return {stream:Readable.fromWeb(r.body), type:'arbitrary'};
-      console.error('stream http',r.status,url.split('/').pop());
-      if (/_160\.mp4$/.test(url)) url=url.replace('_160.mp4','_96.mp4');
-      else if (/_96\.mp4$/.test(url)) url=url.replace('_96.mp4','_48.mp4');
-      else break; }
-    throw new Error('stream not available');
+    let url=src.url, lastErr;
+    for (let i=0;i<3;i++) { try { return {stream:await fetchStreamChecked(url), type:'arbitrary'}; }
+      catch(e){ lastErr=e; console.error('stream failed', e.message, url.split('/').pop());
+        if (/stalled|abort/i.test(e.message)) break; // same CDN will stall at any quality
+        if (/_160\.mp4$/.test(url)) url=url.replace('_160.mp4','_96.mp4');
+        else if (/_96\.mp4$/.test(url)) url=url.replace('_96.mp4','_48.mp4');
+        else break; } }
+    throw lastErr || new Error('stream not available');
   }
   let lastErr;
-  for (const u of (src.candidates||[src.url])) { try{ await ensureSoundCloud(); return await play.stream(u); }catch(e){ lastErr=e; scReady=false; console.error('soundcloud stream failed',e.message); } }
+  for (const u of (src.candidates||[src.url])) { try{ return await soundCloudStream(u); }catch(e){ lastErr=e; scReady=false; console.error('soundcloud stream failed',e.message); } }
   throw lastErr || new Error('soundcloud failed');
 }
 async function attemptSource(q, song, sourceIdx){
   const src=song.sources[sourceIdx];
   try {
+    console.log('attempt source', src.type, song.title);
     const stream=await streamForSource(src);
-    const res=createAudioResource(stream.stream,{inputType:stream.type,inlineVolume:true}); res.volume?.setVolume(1);
-    q.current={song,sourceIdx,startedAt:Date.now(),intentional:false,handled:false};
+    // No inlineVolume: volume was always 1, and inline volume forces the heavy
+    // PCM + JS opus-encode pipeline that can crawl on the weak host. Without it
+    // ffmpeg encodes libopus directly (ogg demux), far less CPU/RAM.
+    const res=createAudioResource(stream.stream,{inputType:stream.type});
+    const cur={song,sourceIdx,startedAt:Date.now(),intentional:false,handled:false,resource:res};
+    q.current=cur;
     q.player.play(res);
+    // Watchdog: if no audio packets are dispatched, the source is stalled or the
+    // transcoder died silently. Fall back instead of silent "Now playing" forever.
+    let lastProgress=Date.now(), lastDuration=0;
+    cur.watchdog=setInterval(()=>{
+      if (cur.handled || q.current!==cur) { clearInterval(cur.watchdog); return; }
+      if (q.player.state.status===AudioPlayerStatus.Paused) { lastProgress=Date.now(); return; }
+      if (res.playbackDuration>lastDuration) { lastDuration=res.playbackDuration; lastProgress=Date.now(); return; }
+      if (Date.now()-lastProgress>12000) {
+        console.error('watchdog: no audio progress for 12s on', src.type, 'playbackDuration', res.playbackDuration);
+        cur.handled=true; clearInterval(cur.watchdog); q.current=null;
+        try{ q.player.stop(true); }catch(e){}
+        if (sourceIdx+1 < song.sources.length) { q.channel?.send('Ek source pe song ruk gaya, dusre player se try karta hu 🔁'); attemptSource(q, song, sourceIdx+1); }
+        else { q.channel?.send('That song refused to play har player pe. Dusra song try karo 😭'); playNext(q.guild, q.channel); }
+      }
+    },3000);
     if (sourceIdx===0) q.channel?.send(`🎶 Now playing **${song.title}** — requested by ${song.by}. Good taste, cutie 😏`);
     else q.channel?.send(`🎶 Ab chal raha hai **${song.title}** (${src.type==='saavn'?'JioSaavn':'SoundCloud'}) 🔥`);
   } catch(e) { console.error('attempt failed',src.type,e.message);
@@ -231,7 +298,12 @@ client.on('messageCreate', async msg => {
       const q = getQueue(msg.guild); q.songs.push(song);
       let conn = getVoiceConnection(msg.guild.id);
       q.channel = msg.channel;
-      if (!conn) { conn = joinVoiceChannel({ channelId: vc.id, guildId: msg.guild.id, adapterCreator: msg.guild.voiceAdapterCreator, selfDeaf:false, selfMute:false }); conn.subscribe(q.player); conn.on('error',e=>console.error('conn error',e)); }
+      if (conn && (conn.state.status===VoiceConnectionStatus.Destroyed || conn.state.status===VoiceConnectionStatus.Disconnected)) { try{conn.destroy();}catch(e){} conn=null; }
+      if (!conn) { conn = joinVoiceChannel({ channelId: vc.id, guildId: msg.guild.id, adapterCreator: msg.guild.voiceAdapterCreator, selfDeaf:false, selfMute:false }); conn.on('error',e=>console.error('conn error',e)); conn.on('stateChange',(o,n)=>console.log('conn',o.status,'->',n.status)); }
+      if (conn.state.subscription?.player!==q.player) conn.subscribe(q.player);
+      // Don't start dispatching packets before the connection can transmit them.
+      try { await entersState(conn, VoiceConnectionStatus.Ready, 12000); }
+      catch(e){ console.error('conn not ready in 12s, state', conn.state.status); }
       if (!q.playing) playNext(msg.guild, msg.channel); else msg.channel.send(`Added to queue: **${song.title}** 🎶`);
       return;
     }
@@ -262,4 +334,5 @@ client.on('messageCreate', async msg => {
   } catch (e) { console.error(e); msg.reply('Oops, my circuits glitched 😭 Try again.'); }
 });
 
-client.login(process.env.DISCORD_TOKEN);
+if (require.main===module) client.login(process.env.DISCORD_TOKEN);
+module.exports={ resolveSong, streamForSource, attemptSource, getQueue };
