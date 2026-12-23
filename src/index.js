@@ -6,42 +6,76 @@ const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder
 const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus, getVoiceConnection, generateDependencyReport, entersState, VoiceConnectionStatus, NoSubscriberBehavior } = require('@discordjs/voice');
 console.log(generateDependencyReport());
 const play = require('play-dl');
-const { spawn } = require('child_process');
-const fs=require('fs'), os=require('os'), path=require('path');
-function ytStream(url){ const yt=spawn('yt-dlp',['-f','bestaudio[ext=m4a]/bestaudio','--no-playlist','--no-warnings','--extractor-args','youtube:player_client=android_vr,web_safari','-o','-',url]); yt.stderr.on('data',d=>console.error('yt-dlp:',d.toString())); yt.on('error',e=>console.error(e)); return yt.stdout; }
+const crypto = require('crypto');
+const { Readable } = require('stream');
+// ACLClouds DNS is flaky (EAI_AGAIN) — retry network calls instead of failing the song.
+async function fetchRetry(url, tries=3){ let lastErr; for(let i=0;i<tries;i++){ try{ return await fetch(url); }catch(e){ lastErr=e; console.error('fetch retry',i+1,e.code||e.message); await new Promise(r=>setTimeout(r,600*(i+1))); } } throw lastErr; }
 let scReady=false;
 async function ensureSoundCloud(){ if(scReady) return; const id=await play.getFreeClientID(); await play.setToken({soundcloud:{client_id:id}}); scReady=true; }
-async function searchSaavn(q){ try{ const r=await fetch('https://www.jiosaavn.com/api.php?__call=autocomplete.get&_format=json&_marker=0&cc=in&query='+encodeURIComponent(q)).then(x=>x.json()); const s=r.songs?.data?.[0]; if(!s) return null;
-  const d=await fetch('https://www.jiosaavn.com/api.php?__call=song.getDetails&cc=in&_format=json&pids='+s.id).then(x=>x.json()); const enc=d[s.id]?.encrypted_media_url; if(!enc) return null;
-  const forge=require('node-forge'); const dec=forge.cipher.createDecipher('DES-ECB','38346591'); dec.start({iv:''}); dec.update(forge.util.createBuffer(forge.util.decode64(enc))); dec.finish(); let url=dec.output.toString().replace('_96.mp4','_320.mp4');
-  return {title:s.title+' - '+(s.more_info?.primary_artists||''),url,saavn:true}; }catch(e){ return null; } }
+const decodeEntities=s=>String(s||'').replace(/&amp;/g,'&').replace(/&quot;/g,'"').replace(/&#0?39;|&apos;/g,"'").replace(/&lt;/g,'<').replace(/&gt;/g,'>');
+async function searchSaavn(q){ try{
+  // search.getResults ranks far better than autocomplete (autocomplete gave a 1996
+  // "Kesariya" instead of the Brahmastra one). Re-rank: full song, no remix/lofi/
+  // teaser unless asked, title match, then popularity (play_count).
+  const r=await fetchRetry('https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&cc=in&p=1&n=10&q='+encodeURIComponent(q)).then(x=>x.json());
+  const norm=s=>decodeEntities(s).toLowerCase().replace(/\(.*?\)/g,'').replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim();
+  const qn=norm(q), qWords=new Set(qn.split(' '));
+  const badWords=['remix','lofi','instrumental','teaser','dance mix','mashup','cover','karaoke','sped up','slowed'];
+  const scored=(r.results||[]).filter(s=>s.encrypted_media_url && Number(s.duration)>60).map(s=>{
+    const t=decodeEntities(s.song), tn=norm(t);
+    let score=Math.log10(Number(s.play_count)||1);
+    if(tn===qn) score+=6; else if(qWords.size && [...qWords].every(w=>tn.includes(w))) score+=3;
+    const artists=norm(s.primary_artists||'');
+    if([...qWords].some(w=>w.length>2 && artists.includes(w))) score+=2;
+    for(const b of badWords) if(t.toLowerCase().includes(b) && !q.toLowerCase().includes(b)) score-=8;
+    return {s,score};
+  }).sort((a,b)=>b.score-a.score);
+  const top=scored[0]?.s;
+  if(!top){ console.error('saavn: no playable result for',q); return null; }
+  // DES-ECB via 3DES with the same key repeated (Node/OpenSSL 3 dropped plain DES,
+  // but des-ede3 is available in Node 22 and 24). No extra library needed.
+  const key=Buffer.concat([Buffer.from('38346591'),Buffer.from('38346591'),Buffer.from('38346591')]);
+  const decipher=crypto.createDecipheriv('des-ede3',key,null);
+  const url=Buffer.concat([decipher.update(Buffer.from(top.encrypted_media_url,'base64')),decipher.final()]).toString().replace(/_\d+\.mp4$/,'_160.mp4');
+  return {title:decodeEntities(top.song)+' - '+decodeEntities(top.primary_artists||''),url,saavn:true,duration:Number(top.duration)||null};
+ }catch(e){ console.error('saavn search failed:',e.code||e.message); return null; } }
 async function searchSoundCloud(q){ await ensureSoundCloud(); let all=await play.search(q,{limit:10,source:{soundcloud:'tracks'}}); let r=all.filter(x=>(x.durationInSec||0)>60); if(!r.length){ const r2=await play.search(q.split(' ').slice(0,4).join(' '),{limit:10,source:{soundcloud:'tracks'}}); r=r2.filter(x=>(x.durationInSec||0)>60); if(!r.length) r=all.length?all:r2; } return r[0]?{title:r[0].name,url:r[0].permalink,candidates:r.map(x=>x.permalink)}:null; }
+async function sourcesForQuery(q){
+  const [sv, sc] = await Promise.allSettled([searchSaavn(q), searchSoundCloud(q)]);
+  const sources = [];
+  if (sv.status==='fulfilled' && sv.value) sources.push({type:'saavn', title:sv.value.title, url:sv.value.url, duration:sv.value.duration});
+  if (sc.status==='fulfilled' && sc.value) sources.push({type:'soundcloud', title:sc.value.title, url:sc.value.url, candidates:sc.value.candidates});
+  if (!sources.length) return null;
+  return { title: sources[0].title, duration: sources[0].duration||null, sources };
+}
 async function resolveSong(input){
   const url=input.trim();
   if(/^https?:\/\//i.test(url)){
     if(url.includes('open.spotify.com')){
       let q=null;
       const id=url.match(/track\/([A-Za-z0-9]+)/)?.[1];
-      if(id){ const html=await fetch('https://open.spotify.com/embed/track/'+id).then(r=>r.text()).catch(()=> ''); const t=html.match(/<title[^>]*>([^<]+) \| Spotify<\/title>/)?.[1]; if(t) q=t.replace(' - ',' '); }
-      if(!q){ const o=await fetch('https://open.spotify.com/oembed?url='+encodeURIComponent(url)).then(r=>r.json()).catch(()=>null); q=o?.title; }
+      if(id){ const html=await fetchRetry('https://open.spotify.com/embed/track/'+id).then(r=>r.text()).catch(()=> ''); const t=html.match(/<title[^>]*>([^<]+) \| Spotify<\/title>/)?.[1]; if(t) q=t.replace(' - ',' '); }
+      if(!q){ const o=await fetchRetry('https://open.spotify.com/oembed?url='+encodeURIComponent(url)).then(r=>r.json()).catch(()=>null); q=o?.title; }
       if(!q) throw new Error('spotify not found');
-      const sv=await searchSaavn(q); if(sv) return sv;
-      const found=await searchSoundCloud(q); if(found) return {...found,title:q.split(',')[0]};
-      const yt=await play.search(q+' official audio',{limit:5}); const pickYt=yt.find(v=>/official|audio|lyric/i.test(v.title))||yt[0]; if(pickYt) return {title:pickYt.title,url:pickYt.url};
+      const found=await sourcesForQuery(q); if(found) return found;
       throw new Error('spotify not found');
     }
-    if(url.includes('soundcloud.com')){ await ensureSoundCloud(); const info=await play.soundcloud(url); return {title:info.name,url}; }
+    if(url.includes('soundcloud.com')){ await ensureSoundCloud(); const info=await play.soundcloud(url);
+      const byTitle=await searchSaavn(info.name).catch(()=>null);
+      const sources=[]; if(byTitle) sources.push({type:'saavn',title:byTitle.title,url:byTitle.url,duration:byTitle.duration});
+      sources.push({type:'soundcloud',title:info.name,url,candidates:[url]});
+      return {title:info.name,duration:byTitle?.duration||null,sources}; }
     if(url.includes('youtube.com')||url.includes('youtu.be')){
-      try{ const info=await play.video_basic_info(url); return {title:info.video_details.title,url}; }
-      catch(e){ const o=await fetch('https://www.youtube.com/oembed?format=json&url='+encodeURIComponent(url)).then(r=>r.json()).catch(()=>null);
-        if(o?.title){ const found=await searchSoundCloud(o.title); if(found) return {...found,title:o.title}; } throw e; }
+      // YouTube blocks the hosting IP, so play the same song from JioSaavn/SoundCloud instead.
+      let title=null;
+      try{ const info=await play.video_basic_info(url); title=info.video_details.title; }
+      catch(e){ const o=await fetchRetry('https://www.youtube.com/oembed?format=json&url='+encodeURIComponent(url)).then(r=>r.json()).catch(()=>null); title=o?.title; }
+      if(title){ const found=await sourcesForQuery(title); if(found) return found; }
+      throw new Error('youtube song not found elsewhere');
     }
-    return {title:'Link',url};
+    return {title:'Link',duration:null,sources:[{type:'direct',title:'Link',url}]};
   }
-  const sv=await searchSaavn(url); if(sv) return sv;
-  const found=await searchSoundCloud(url); if(found) return found;
-  const yt=await play.search(url,{limit:1}); if(yt[0]) return {title:yt[0].title,url:yt[0].url};
-  return null;
+  return sourcesForQuery(url);
 }
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.GuildMembers] });
@@ -78,24 +112,57 @@ async function weather(city) {
 const codeText = c => ({0:'Clear sky ☀️',1:'Mostly clear 🌤️',2:'Partly cloudy ⛅',3:'Overcast ☁️',45:'Fog 🌫️',51:'Light drizzle 🌦️',61:'Rain 🌧️',63:'Rain 🌧️',65:'Heavy rain 🌧️',71:'Snow ❄️',80:'Showers 🌦️',95:'Thunderstorm ⛈️'}[c] || 'Weather 🌦️');
 
 function getQueue(guild) {
-  if (!queues.has(guild.id)) queues.set(guild.id, { songs: [], player: createAudioPlayer({behaviors:{noSubscriber:NoSubscriberBehavior.Play}}), playing: false });
+  if (!queues.has(guild.id)) {
+    const q = { songs: [], player: createAudioPlayer({behaviors:{noSubscriber:NoSubscriberBehavior.Play}}), playing: false, current: null, guild, channel: null };
+    q.player.on('error', e => { console.error('player error', e.message);
+      const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; q.current=null;
+      if (!cur.intentional && cur.sourceIdx+1 < cur.song.sources.length) attemptSource(q, cur.song, cur.sourceIdx+1);
+      else playNext(q.guild, q.channel); });
+    q.player.on(AudioPlayerStatus.Idle, () => {
+      const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; q.current=null;
+      const playedSec=(Date.now()-cur.startedAt)/1000;
+      const endedEarly = !cur.intentional && playedSec < 20 && (!cur.song.duration || playedSec < cur.song.duration-15);
+      console.log('idle after',Math.round(playedSec),'s source',cur.song.sources[cur.sourceIdx]?.type,'early',endedEarly);
+      if (endedEarly && cur.sourceIdx+1 < cur.song.sources.length) { q.channel?.send('Ek source pe song ruk gaya, dusre player se try karta hu 🔁'); attemptSource(q, cur.song, cur.sourceIdx+1); }
+      else playNext(q.guild, q.channel); });
+    queues.set(guild.id, q);
+  }
   return queues.get(guild.id);
 }
-async function playNext(guild, channel) {
-  const q = getQueue(guild);
-  const song = q.songs.shift();
-  if (!song) { q.playing = false; return channel.send('Queue finished. Someone play something, I get lonely 🥺'); }
-  q.playing = true; q.current = song;
+async function streamForSource(src){
+  if (src.type==='saavn' || src.type==='direct') {
+    let url=src.url;
+    for (let i=0;i<3;i++) { const r=await fetchRetry(url);
+      if (r.ok && r.body) return {stream:Readable.fromWeb(r.body), type:'arbitrary'};
+      console.error('stream http',r.status,url.split('/').pop());
+      if (/_160\.mp4$/.test(url)) url=url.replace('_160.mp4','_96.mp4');
+      else if (/_96\.mp4$/.test(url)) url=url.replace('_96.mp4','_48.mp4');
+      else break; }
+    throw new Error('stream not available');
+  }
+  let lastErr;
+  for (const u of (src.candidates||[src.url])) { try{ await ensureSoundCloud(); return await play.stream(u); }catch(e){ lastErr=e; scReady=false; console.error('soundcloud stream failed',e.message); } }
+  throw lastErr || new Error('soundcloud failed');
+}
+async function attemptSource(q, song, sourceIdx){
+  const src=song.sources[sourceIdx];
   try {
-    let stream;
-    if(song.saavn){ const r=await fetch(song.url); stream={stream:r.body,type:'arbitrary'}; }
-    else if(song.url.includes('youtube.com')||song.url.includes('youtu.be')){ stream={stream:ytStream(song.url),type:'arbitrary'}; }
-    else { let lastErr; for(const u of (song.candidates||[song.url])){ try{ await ensureSoundCloud(); stream=await play.stream(u); break; }catch(e){ lastErr=e; scReady=false; } }
-      if(!stream){ const yt=await play.search(song.title,{limit:1}).catch(()=>[]); if(yt[0]) stream={stream:ytStream(yt[0].url),type:'arbitrary'}; }
-      if(!stream) throw lastErr; }
-    const res=createAudioResource(stream.stream,{inputType:stream.type,inlineVolume:true}); res.volume?.setVolume(1); q.player.play(res);
-    channel.send(`🎶 Now playing **${song.title}** — requested by ${song.by}. Good taste, cutie 😏`);
-  } catch (e) { console.error(e); channel.send('That song refused to play. Even songs play hard to get with me 😭'); playNext(guild, channel); }
+    const stream=await streamForSource(src);
+    const res=createAudioResource(stream.stream,{inputType:stream.type,inlineVolume:true}); res.volume?.setVolume(1);
+    q.current={song,sourceIdx,startedAt:Date.now(),intentional:false,handled:false};
+    q.player.play(res);
+    if (sourceIdx===0) q.channel?.send(`🎶 Now playing **${song.title}** — requested by ${song.by}. Good taste, cutie 😏`);
+    else q.channel?.send(`🎶 Ab chal raha hai **${song.title}** (${src.type==='saavn'?'JioSaavn':'SoundCloud'}) 🔥`);
+  } catch(e) { console.error('attempt failed',src.type,e.message);
+    if (sourceIdx+1 < song.sources.length) attemptSource(q, song, sourceIdx+1);
+    else { q.channel?.send('That song refused to play har player pe. Dusra song try karo 😭'); playNext(q.guild, q.channel); } }
+}
+async function playNext(guild, channel) {
+  const q = getQueue(guild); if (channel) q.channel=channel;
+  const song = q.songs.shift();
+  if (!song) { q.playing=false; q.current=null; return q.channel?.send('Queue finished. Someone play something, I get lonely 🥺'); }
+  q.playing=true;
+  attemptSource(q, song, 0);
 }
 
 client.once('ready', () => { console.log(`Doobie is online as ${client.user.tag}`); client.user.setActivity('flirting & playing music 💘'); });
@@ -160,18 +227,18 @@ client.on('messageCreate', async msg => {
       await msg.reply(`Searching **${arg}** for you, ${name}... 💙`);
       let resolved; try{ resolved=await resolveSong(arg); }catch(e){ console.error(e); return msg.channel.send('That link refused to play 😭 Try song name instead.'); }
       if (!resolved) return msg.channel.send('No song found. Your taste is too unique 😭');
-      const song = { title: resolved.title, url: resolved.url, candidates: resolved.candidates||[resolved.url], by: name };
+      const song = { ...resolved, by: name };
       const q = getQueue(msg.guild); q.songs.push(song);
       let conn = getVoiceConnection(msg.guild.id);
-      if (!conn) { conn = joinVoiceChannel({ channelId: vc.id, guildId: msg.guild.id, adapterCreator: msg.guild.voiceAdapterCreator, selfDeaf:false, selfMute:false }); conn.subscribe(q.player); q.player.on('error',e=>console.error('player error',e)); conn.on('error',e=>console.error('conn error',e));
-        q.player.on(AudioPlayerStatus.Idle, () => playNext(msg.guild, msg.channel)); }
+      q.channel = msg.channel;
+      if (!conn) { conn = joinVoiceChannel({ channelId: vc.id, guildId: msg.guild.id, adapterCreator: msg.guild.voiceAdapterCreator, selfDeaf:false, selfMute:false }); conn.subscribe(q.player); conn.on('error',e=>console.error('conn error',e)); }
       if (!q.playing) playNext(msg.guild, msg.channel); else msg.channel.send(`Added to queue: **${song.title}** 🎶`);
       return;
     }
-    if (cmd === 'skip') { getQueue(msg.guild).player.stop(); return msg.reply('Skipped. Next banger please 🔥'); }
+    if (cmd === 'skip') { const q=getQueue(msg.guild); if(q.current) q.current.intentional=true; q.player.stop(); return msg.reply('Skipped. Next banger please 🔥'); }
     if (cmd === 'pause') { getQueue(msg.guild).player.pause(); return msg.reply('Paused ⏸️'); }
     if (cmd === 'resume') { getQueue(msg.guild).player.unpause(); return msg.reply('Resumed ▶️'); }
-    if (cmd === 'stop' || cmd === 'disconnect' || cmd === 'leave') { const q = getQueue(msg.guild); q.songs = []; q.playing=false; q.current=null; q.player.stop(true); getVoiceConnection(msg.guild.id)?.destroy(); return msg.reply('Music stopped. I will miss your voice channel 🥺'); }
+    if (cmd === 'stop' || cmd === 'disconnect' || cmd === 'leave') { const q = getQueue(msg.guild); q.songs = []; q.playing=false; if(q.current) q.current.intentional=true; q.current=null; q.player.stop(true); getVoiceConnection(msg.guild.id)?.destroy(); return msg.reply('Music stopped. I will miss your voice channel 🥺'); }
     if (cmd === 'queue') { const q = getQueue(msg.guild); return msg.reply(q.songs.length ? q.songs.map((s,i)=>`${i+1}. ${s.title}`).join('\n') : 'Queue is empty. Play something!'); }
     if (cmd === 'coinflip') return msg.reply(`🪙 **${Math.random() < .5 ? 'Heads' : 'Tails'}!**`);
     if (cmd === 'dice') return msg.reply(`🎲 You rolled **${1 + Math.floor(Math.random()*6)}**`);
