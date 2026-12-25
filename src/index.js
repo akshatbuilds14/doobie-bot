@@ -124,9 +124,15 @@ function getQueue(guild) {
     q.player.on(AudioPlayerStatus.Idle, () => {
       const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; clearInterval(cur.watchdog); q.current=null;
       const playedSec=(Date.now()-cur.startedAt)/1000;
-      const endedEarly = !cur.intentional && playedSec < 20 && (!cur.song.duration || playedSec < cur.song.duration-15);
-      console.log('idle after',Math.round(playedSec),'s source',cur.song.sources[cur.sourceIdx]?.type,'early',endedEarly);
+      // A song that ends far before its known duration failed mid-stream (host
+      // network drop / transcoder death), whatever the elapsed time. Retry the
+      // next source; if none is left, retry the same source from the start up
+      // to 2 times before giving up. 30-40s stops were slipping past the old
+      // playedSec<20 check and ending the queue.
+      const endedEarly = !cur.intentional && cur.song.duration && playedSec < cur.song.duration-15;
+      console.log('idle after',Math.round(playedSec),'s source',cur.song.sources[cur.sourceIdx]?.type,'early',!!endedEarly);
       if (endedEarly && cur.sourceIdx+1 < cur.song.sources.length) { q.channel?.send('Ek source pe song ruk gaya, dusre player se try karta hu 🔁'); attemptSource(q, cur.song, cur.sourceIdx+1); }
+      else if (endedEarly && (cur.song.retries||0) < 2) { cur.song.retries=(cur.song.retries||0)+1; q.channel?.send('Song beech mein ruk gaya, phir se chalata hu 🔁'); attemptSource(q, cur.song, 0); }
       else playNext(q.guild, q.channel); });
     queues.set(guild.id, q);
   }
@@ -136,23 +142,38 @@ const CDN_HEADERS = { 'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Ap
 // Fetch a stream and prove bytes actually flow before handing it to the player.
 // A CDN that accepts the connection but stalls (geo/IP throttling on the host)
 // otherwise looks exactly like "Now playing" with silence forever.
-async function fetchStreamChecked(url, timeoutMs=8000){
-  const ac=new AbortController();
-  const timer=setTimeout(()=>ac.abort(), timeoutMs);
-  let r;
-  try { r=await fetch(url,{headers:CDN_HEADERS, signal:ac.signal}); }
-  finally { /* keep timer until first chunk */ }
-  if (!r.ok || !r.body) { clearTimeout(timer); throw new Error('stream http '+r.status); }
-  const reader=r.body.getReader();
-  let first;
-  try { first=await reader.read(); }
-  catch(e){ clearTimeout(timer); throw new Error('stream stalled before first byte: '+(e.code||e.message)); }
-  clearTimeout(timer);
-  if (first.done || !first.value?.length) throw new Error('stream empty');
-  console.log('stream first chunk', first.value.length, 'bytes from', new URL(url).host);
-  async function* gen(){ yield Buffer.from(first.value);
-    for(;;){ const {done,value}=await reader.read(); if(done) break; yield Buffer.from(value); } }
-  return Readable.from(gen());
+// Download the whole file first, then hand ffmpeg a complete local buffer.
+// Streaming straight from the CDN means one network hiccup on the weak host
+// kills the song mid-play (the 30-40s stops). Songs are 3-8MB and the CDN
+// serves them in seconds, so full download is fast and then playback cannot
+// be interrupted by the network. Range-resume if a download drops midway.
+async function downloadChecked(url, timeoutMs=30000){
+  let buf=Buffer.alloc(0), total=null, lastErr;
+  for (let attempt=0; attempt<4; attempt++) {
+    const ac=new AbortController();
+    const timer=setTimeout(()=>ac.abort(), timeoutMs);
+    try {
+      const headers={...CDN_HEADERS};
+      if (buf.length) headers.Range='bytes='+buf.length+'-';
+      const r=await fetch(url,{headers, signal:ac.signal});
+      if (!r.ok || !r.body) throw new Error('stream http '+r.status);
+      if (buf.length && r.status!==206) buf=Buffer.alloc(0); // server ignored Range, restart
+      const cr=r.headers.get('content-range');
+      if (cr) total=Number(cr.split('/')[1])||total;
+      else if (r.headers.get('content-length')) total=buf.length+Number(r.headers.get('content-length'));
+      for await (const chunk of r.body) buf=Buffer.concat([buf, Buffer.from(chunk)]);
+      clearTimeout(timer);
+      if (!total || buf.length>=total) { console.log('downloaded',(buf.length/1048576).toFixed(2),'MB from',new URL(url).host); return buf; }
+      console.error('download short',buf.length,'of',total,'resuming');
+    } catch(e){ clearTimeout(timer); lastErr=e; console.error('download attempt',attempt+1,'failed at',buf.length,'bytes:',e.code||e.message);
+      await new Promise(r=>setTimeout(r,700*(attempt+1))); }
+  }
+  if (buf.length>200000) { console.error('using partial download',buf.length,'bytes'); return buf; }
+  throw lastErr || new Error('download failed');
+}
+async function fetchStreamChecked(url){
+  const buf=await downloadChecked(url);
+  return Readable.from([buf]);
 }
 async function soundCloudStream(permalink){
   // play-dl's stream() 404s now: SoundCloud only offers HLS AAC transcodings.
@@ -170,11 +191,12 @@ async function soundCloudStream(permalink){
   if (mapLine) { const m=mapLine.match(/URI="([^"]+)"/); if (m) segUrls.push(new URL(m[1], j.url).href); }
   for (const l of lines) if (!l.startsWith('#')) segUrls.push(new URL(l, j.url).href);
   if (!segUrls.length) throw new Error('soundcloud playlist empty');
-  // Prove the first segment flows before committing to this source.
-  const firstSeg=await fetchStreamChecked(segUrls[0]);
-  async function* gen(){ yield* firstSeg;
-    for (const u of segUrls.slice(1)) { const resp=await fetchRetry(u); if (resp.ok && resp.body) yield Buffer.from(await resp.arrayBuffer()); } }
-  return {stream:Readable.from(gen()), type:'arbitrary'};
+  // Download every segment up front (with resume) so a mid-song network drop
+  // on the host cannot kill playback, same as the Saavn path.
+  const parts=[];
+  for (const u of segUrls) parts.push(await downloadChecked(u));
+  console.log('soundcloud downloaded',segUrls.length,'segments');
+  return {stream:Readable.from(parts), type:'arbitrary'};
 }
 async function streamForSource(src){
   if (src.type==='saavn' || src.type==='direct') {
