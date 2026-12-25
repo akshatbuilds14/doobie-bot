@@ -9,7 +9,9 @@ const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerSta
 console.log(generateDependencyReport());
 const play = require('play-dl');
 const crypto = require('crypto');
-const { Readable } = require('stream');
+const { Readable, PassThrough } = require('stream');
+const { spawn } = require('child_process');
+let FFMPEG='ffmpeg'; try{ FFMPEG=require('ffmpeg-static')||'ffmpeg'; }catch(e){}
 // ACLClouds DNS is flaky (EAI_AGAIN) — retry network calls instead of failing the song.
 async function fetchRetry(url, tries=3, opts){ let lastErr; for(let i=0;i<tries;i++){ try{ return await fetch(url, opts); }catch(e){ lastErr=e; console.error('fetch retry',i+1,e.code||e.message); await new Promise(r=>setTimeout(r,600*(i+1))); } } throw lastErr; }
 let scReady=false, scClientId=null;
@@ -115,7 +117,9 @@ const codeText = c => ({0:'Clear sky ☀️',1:'Mostly clear 🌤️',2:'Partly 
 
 function getQueue(guild) {
   if (!queues.has(guild.id)) {
-    const q = { songs: [], player: createAudioPlayer({behaviors:{noSubscriber:NoSubscriberBehavior.Play}}), playing: false, current: null, guild, channel: null };
+    const q = { songs: [], // The default maxMissedFrames is 5 (100ms): a tiny CPU pause on a small host
+    // ends the song. Allow 30s; the 12s watchdog still handles real stalls.
+    player: createAudioPlayer({behaviors:{noSubscriber:NoSubscriberBehavior.Play, maxMissedFrames:1500}}), playing: false, current: null, guild, channel: null };
     q.player.on('stateChange', (o,n)=>console.log('player', o.status, '->', n.status));
     q.player.on('error', e => { console.error('player error', e.message);
       const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; clearInterval(cur.watchdog); clearInterval(cur.heartbeat); q.current=null;
@@ -123,19 +127,15 @@ function getQueue(guild) {
       else playNext(q.guild, q.channel); });
     q.player.on(AudioPlayerStatus.Idle, () => {
       const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; clearInterval(cur.watchdog); clearInterval(cur.heartbeat); q.current=null;
-      const playedSec=(Date.now()-cur.startedAt)/1000;
-      // If the voice connection died mid-song, packets went nowhere; treat it
-      // like an early end so the song retries instead of vanishing.
-      const connGone = !getVoiceConnection(q.guild.id) || getVoiceConnection(q.guild.id).state.status!==VoiceConnectionStatus.Ready;
-      // A song that ends far before its known duration failed mid-stream (host
-      // network drop / transcoder death), whatever the elapsed time. Retry the
-      // next source; if none is left, retry the same source from the start up
-      // to 2 times before giving up. 30-40s stops were slipping past the old
-      // playedSec<20 check and ending the queue.
-      const endedEarly = !cur.intentional && cur.song.duration && (playedSec < cur.song.duration-15 || connGone);
-      console.log('idle after',Math.round(playedSec),'s source',cur.song.sources[cur.sourceIdx]?.type,'early',!!endedEarly);
-      if (endedEarly && cur.sourceIdx+1 < cur.song.sources.length) { q.channel?.send('Ek source pe song ruk gaya, dusre player se try karta hu 🔁'); attemptSource(q, cur.song, cur.sourceIdx+1); }
-      else if (endedEarly && (cur.song.retries||0) < 2) { cur.song.retries=(cur.song.retries||0)+1; q.channel?.send('Song beech mein ruk gaya, phir se chalata hu 🔁'); attemptSource(q, cur.song, 0); }
+      // Position in the song = real audio sent, not wall-clock time.
+      const position=cur.offset+cur.resource.playbackDuration/1000;
+      const endedEarly = !cur.intentional && cur.song.duration && position < cur.song.duration-10;
+      console.log('idle at',Math.round(position),'s /',cur.song.duration||'?','source',cur.song.sources[cur.sourceIdx]?.type,'early',!!endedEarly);
+      // Resume from where it stopped: same source twice, then the next one.
+      if (endedEarly && (cur.song.retries||0) < 3) {
+        cur.song.retries=(cur.song.retries||0)+1;
+        const next = cur.song.retries>2 && cur.sourceIdx+1<cur.song.sources.length ? cur.sourceIdx+1 : cur.sourceIdx;
+        attemptSource(q, cur.song, next, position); }
       else playNext(q.guild, q.channel); });
     queues.set(guild.id, q);
   }
@@ -151,32 +151,45 @@ const CDN_HEADERS = { 'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Ap
 // serves them in seconds, so full download is fast and then playback cannot
 // be interrupted by the network. Range-resume if a download drops midway.
 async function downloadChecked(url, timeoutMs=30000){
-  let buf=Buffer.alloc(0), total=null, lastErr;
+  let parts=[], size=0, total=null, lastErr;
   for (let attempt=0; attempt<4; attempt++) {
     const ac=new AbortController();
     const timer=setTimeout(()=>ac.abort(), timeoutMs);
     try {
       const headers={...CDN_HEADERS};
-      if (buf.length) headers.Range='bytes='+buf.length+'-';
+      if (size) headers.Range='bytes='+size+'-';
       const r=await fetch(url,{headers, signal:ac.signal});
       if (!r.ok || !r.body) throw new Error('stream http '+r.status);
-      if (buf.length && r.status!==206) buf=Buffer.alloc(0); // server ignored Range, restart
+      if (size && r.status!==206) { parts=[]; size=0; } // server ignored Range, restart
       const cr=r.headers.get('content-range');
       if (cr) total=Number(cr.split('/')[1])||total;
-      else if (r.headers.get('content-length')) total=buf.length+Number(r.headers.get('content-length'));
-      for await (const chunk of r.body) buf=Buffer.concat([buf, Buffer.from(chunk)]);
+      else if (r.headers.get('content-length')) total=size+Number(r.headers.get('content-length'));
+      for await (const chunk of r.body) { parts.push(Buffer.from(chunk)); size+=chunk.length; }
       clearTimeout(timer);
-      if (!total || buf.length>=total) { console.log('downloaded',(buf.length/1048576).toFixed(2),'MB from',new URL(url).host); return buf; }
-      console.error('download short',buf.length,'of',total,'resuming');
-    } catch(e){ clearTimeout(timer); lastErr=e; console.error('download attempt',attempt+1,'failed at',buf.length,'bytes:',e.code||e.message);
+      if (!total || size>=total) { console.log('downloaded',(size/1048576).toFixed(2),'MB from',new URL(url).host); return Buffer.concat(parts); }
+      console.error('download short',size,'of',total,'resuming');
+    } catch(e){ clearTimeout(timer); lastErr=e; console.error('download attempt',attempt+1,'failed at',size,'bytes:',e.code||e.message);
       await new Promise(r=>setTimeout(r,700*(attempt+1))); }
   }
-  if (buf.length>200000) { console.error('using partial download',buf.length,'bytes'); return buf; }
   throw lastErr || new Error('download failed');
 }
-async function fetchStreamChecked(url){
-  const buf=await downloadChecked(url);
-  return Readable.from([buf]);
+// Our own ffmpeg: cheapest Opus settings, and a big output buffer so encoding
+// runs well ahead of playback. startSec resumes a song part-way through.
+function transcode(parts, startSec=0){
+  const args=['-loglevel','error','-i','pipe:0'];
+  if (startSec>0) args.push('-ss',String(startSec));
+  args.push('-vn','-ar','48000','-ac','2','-c:a','libopus','-b:a','96k','-compression_level','0','-frame_duration','20','-f','ogg','pipe:1');
+  const ff=spawn(FFMPEG,args,{stdio:['pipe','pipe','pipe']});
+  const out=new PassThrough({highWaterMark:8*1024*1024});
+  let done=false;
+  ff.stdin.on('error',()=>{}); // ffmpeg closed early; the exit log explains why
+  ff.stderr.on('data',d=>console.error('ffmpeg:',String(d).trim().slice(0,300)));
+  ff.on('error',e=>out.destroy(e));
+  ff.on('exit',(code,signal)=>{ done=true; if(code||signal) console.log('ffmpeg exit code',code,'signal',signal); });
+  out.once('close',()=>{ if(!done) ff.kill('SIGKILL'); });
+  ff.stdout.pipe(out);
+  Readable.from(parts).pipe(ff.stdin);
+  return {stream:out, type:'ogg/opus'};
 }
 async function soundCloudStream(permalink){
   // play-dl's stream() 404s now: SoundCloud only offers HLS AAC transcodings.
@@ -199,12 +212,15 @@ async function soundCloudStream(permalink){
   const parts=[];
   for (const u of segUrls) parts.push(await downloadChecked(u));
   console.log('soundcloud downloaded',segUrls.length,'segments');
-  return {stream:Readable.from(parts), type:'arbitrary'};
+  return parts;
 }
-async function streamForSource(src){
+async function streamForSource(src, startSec=0){
+  // src.data keeps the download so a resume starts instantly.
+  if (src.data) return transcode(src.data, startSec);
+  let lastErr;
   if (src.type==='saavn' || src.type==='direct') {
-    let url=src.url, lastErr;
-    for (let i=0;i<3;i++) { try { return {stream:await fetchStreamChecked(url), type:'arbitrary'}; }
+    let url=src.url;
+    for (let i=0;i<3;i++) { try { src.data=[await downloadChecked(url)]; return transcode(src.data, startSec); }
       catch(e){ lastErr=e; console.error('stream failed', e.message, url.split('/').pop());
         if (/stalled|abort/i.test(e.message)) break; // same CDN will stall at any quality
         if (/_160\.mp4$/.test(url)) url=url.replace('_160.mp4','_96.mp4');
@@ -212,27 +228,23 @@ async function streamForSource(src){
         else break; } }
     throw lastErr || new Error('stream not available');
   }
-  let lastErr;
-  for (const u of (src.candidates||[src.url])) { try{ return await soundCloudStream(u); }catch(e){ lastErr=e; scReady=false; console.error('soundcloud stream failed',e.message); } }
+  for (const u of (src.candidates||[src.url])) { try{ src.data=await soundCloudStream(u); return transcode(src.data, startSec); }catch(e){ lastErr=e; scReady=false; console.error('soundcloud stream failed',e.message); } }
   throw lastErr || new Error('soundcloud failed');
 }
-async function attemptSource(q, song, sourceIdx){
+async function attemptSource(q, song, sourceIdx, startSec=0){
   const src=song.sources[sourceIdx];
   try {
     console.log('attempt source', src.type, song.title);
-    const stream=await streamForSource(src);
-    // No inlineVolume: volume was always 1, and inline volume forces the heavy
-    // PCM + JS opus-encode pipeline that can crawl on the weak host. Without it
-    // ffmpeg encodes libopus directly (ogg demux), far less CPU/RAM.
+    const stream=await streamForSource(src, startSec);
     const res=createAudioResource(stream.stream,{inputType:stream.type});
-    const cur={song,sourceIdx,startedAt:Date.now(),intentional:false,handled:false,resource:res};
+    const cur={song,sourceIdx,offset:startSec,intentional:false,handled:false,resource:res};
     q.current=cur;
     q.player.play(res);
     // Heartbeat: log playback progress every 15s so console screenshots show
     // exactly how far the song got and whether packets kept flowing.
     cur.heartbeat=setInterval(()=>{ if(cur.handled||q.current!==cur){clearInterval(cur.heartbeat);return;}
       const c=getVoiceConnection(q.guild.id);
-      console.log('playing',Math.round(res.playbackDuration/1000),'s /',song.duration||'?','conn',c?c.state.status:'none'); },15000);
+      console.log('playing',Math.round(startSec+res.playbackDuration/1000),'s /',song.duration||'?','conn',c?c.state.status:'none'); },15000);
     // Watchdog: if no audio packets are dispatched, the source is stalled or the
     // transcoder died silently. Fall back instead of silent "Now playing" forever.
     let lastProgress=Date.now(), lastDuration=0;
@@ -244,14 +256,15 @@ async function attemptSource(q, song, sourceIdx){
         console.error('watchdog: no audio progress for 12s on', src.type, 'playbackDuration', res.playbackDuration);
         cur.handled=true; clearInterval(cur.watchdog); clearInterval(cur.heartbeat); q.current=null;
         try{ q.player.stop(true); }catch(e){}
-        if (sourceIdx+1 < song.sources.length) { q.channel?.send('Ek source pe song ruk gaya, dusre player se try karta hu 🔁'); attemptSource(q, song, sourceIdx+1); }
+        if (sourceIdx+1 < song.sources.length) { q.channel?.send('Ek source pe song ruk gaya, dusre player se try karta hu 🔁'); attemptSource(q, song, sourceIdx+1, startSec+res.playbackDuration/1000); }
         else { q.channel?.send('That song refused to play har player pe. Dusra song try karo 😭'); playNext(q.guild, q.channel); }
       }
     },3000);
-    if (sourceIdx===0) q.channel?.send(`🎶 Now playing **${song.title}** — requested by ${song.by}. Good taste, cutie 😏`);
+    if (startSec>0) console.log('resumed at',Math.round(startSec),'s');
+    else if (sourceIdx===0) q.channel?.send(`🎶 Now playing **${song.title}** — requested by ${song.by}. Good taste, cutie 😏`);
     else q.channel?.send(`🎶 Ab chal raha hai **${song.title}** (${src.type==='saavn'?'JioSaavn':'SoundCloud'}) 🔥`);
   } catch(e) { console.error('attempt failed',src.type,e.message);
-    if (sourceIdx+1 < song.sources.length) attemptSource(q, song, sourceIdx+1);
+    if (sourceIdx+1 < song.sources.length) attemptSource(q, song, sourceIdx+1, startSec);
     else { q.channel?.send('That song refused to play har player pe. Dusra song try karo 😭'); playNext(q.guild, q.channel); } }
 }
 async function playNext(guild, channel) {
