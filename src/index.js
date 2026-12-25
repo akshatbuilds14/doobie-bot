@@ -118,11 +118,11 @@ function getQueue(guild) {
     const q = { songs: [], player: createAudioPlayer({behaviors:{noSubscriber:NoSubscriberBehavior.Play}}), playing: false, current: null, guild, channel: null };
     q.player.on('stateChange', (o,n)=>console.log('player', o.status, '->', n.status));
     q.player.on('error', e => { console.error('player error', e.message);
-      const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; clearInterval(cur.watchdog); q.current=null;
+      const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; clearInterval(cur.watchdog); clearInterval(cur.heartbeat); q.current=null;
       if (!cur.intentional && cur.sourceIdx+1 < cur.song.sources.length) attemptSource(q, cur.song, cur.sourceIdx+1);
       else playNext(q.guild, q.channel); });
     q.player.on(AudioPlayerStatus.Idle, () => {
-      const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; clearInterval(cur.watchdog); q.current=null;
+      const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; clearInterval(cur.watchdog); clearInterval(cur.heartbeat); q.current=null;
       const playedSec=(Date.now()-cur.startedAt)/1000;
       // If the voice connection died mid-song, packets went nowhere; treat it
       // like an early end so the song retries instead of vanishing.
@@ -228,6 +228,11 @@ async function attemptSource(q, song, sourceIdx){
     const cur={song,sourceIdx,startedAt:Date.now(),intentional:false,handled:false,resource:res};
     q.current=cur;
     q.player.play(res);
+    // Heartbeat: log playback progress every 15s so console screenshots show
+    // exactly how far the song got and whether packets kept flowing.
+    cur.heartbeat=setInterval(()=>{ if(cur.handled||q.current!==cur){clearInterval(cur.heartbeat);return;}
+      const c=getVoiceConnection(q.guild.id);
+      console.log('playing',Math.round(res.playbackDuration/1000),'s /',song.duration||'?','conn',c?c.state.status:'none'); },15000);
     // Watchdog: if no audio packets are dispatched, the source is stalled or the
     // transcoder died silently. Fall back instead of silent "Now playing" forever.
     let lastProgress=Date.now(), lastDuration=0;
@@ -237,7 +242,7 @@ async function attemptSource(q, song, sourceIdx){
       if (res.playbackDuration>lastDuration) { lastDuration=res.playbackDuration; lastProgress=Date.now(); return; }
       if (Date.now()-lastProgress>12000) {
         console.error('watchdog: no audio progress for 12s on', src.type, 'playbackDuration', res.playbackDuration);
-        cur.handled=true; clearInterval(cur.watchdog); q.current=null;
+        cur.handled=true; clearInterval(cur.watchdog); clearInterval(cur.heartbeat); q.current=null;
         try{ q.player.stop(true); }catch(e){}
         if (sourceIdx+1 < song.sources.length) { q.channel?.send('Ek source pe song ruk gaya, dusre player se try karta hu 🔁'); attemptSource(q, song, sourceIdx+1); }
         else { q.channel?.send('That song refused to play har player pe. Dusra song try karo 😭'); playNext(q.guild, q.channel); }
