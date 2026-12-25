@@ -124,12 +124,15 @@ function getQueue(guild) {
     q.player.on(AudioPlayerStatus.Idle, () => {
       const cur=q.current; if(!cur || cur.handled) return; cur.handled=true; clearInterval(cur.watchdog); q.current=null;
       const playedSec=(Date.now()-cur.startedAt)/1000;
+      // If the voice connection died mid-song, packets went nowhere; treat it
+      // like an early end so the song retries instead of vanishing.
+      const connGone = !getVoiceConnection(q.guild.id) || getVoiceConnection(q.guild.id).state.status!==VoiceConnectionStatus.Ready;
       // A song that ends far before its known duration failed mid-stream (host
       // network drop / transcoder death), whatever the elapsed time. Retry the
       // next source; if none is left, retry the same source from the start up
       // to 2 times before giving up. 30-40s stops were slipping past the old
       // playedSec<20 check and ending the queue.
-      const endedEarly = !cur.intentional && cur.song.duration && playedSec < cur.song.duration-15;
+      const endedEarly = !cur.intentional && cur.song.duration && (playedSec < cur.song.duration-15 || connGone);
       console.log('idle after',Math.round(playedSec),'s source',cur.song.sources[cur.sourceIdx]?.type,'early',!!endedEarly);
       if (endedEarly && cur.sourceIdx+1 < cur.song.sources.length) { q.channel?.send('Ek source pe song ruk gaya, dusre player se try karta hu 🔁'); attemptSource(q, cur.song, cur.sourceIdx+1); }
       else if (endedEarly && (cur.song.retries||0) < 2) { cur.song.retries=(cur.song.retries||0)+1; q.channel?.send('Song beech mein ruk gaya, phir se chalata hu 🔁'); attemptSource(q, cur.song, 0); }
@@ -323,9 +326,23 @@ client.on('messageCreate', async msg => {
       if (conn && (conn.state.status===VoiceConnectionStatus.Destroyed || conn.state.status===VoiceConnectionStatus.Disconnected)) { try{conn.destroy();}catch(e){} conn=null; }
       if (!conn) { conn = joinVoiceChannel({ channelId: vc.id, guildId: msg.guild.id, adapterCreator: msg.guild.voiceAdapterCreator, selfDeaf:false, selfMute:false }); conn.on('error',e=>console.error('conn error',e)); conn.on('stateChange',(o,n)=>console.log('conn',o.status,'->',n.status)); }
       if (conn.state.subscription?.player!==q.player) conn.subscribe(q.player);
-      // Don't start dispatching packets before the connection can transmit them.
-      try { await entersState(conn, VoiceConnectionStatus.Ready, 12000); }
-      catch(e){ console.error('conn not ready in 12s, state', conn.state.status); }
+      // Wait for the voice connection to actually be Ready before playing.
+      // On the host the UDP handshake can stall in 'connecting' (seen in logs:
+      // "conn not ready in 12s"); playing anyway burns the song into the void.
+      // Rejoin fresh up to 3 times, waiting longer each time.
+      for (let joinTry=0; joinTry<3 && conn.state.status!==VoiceConnectionStatus.Ready; joinTry++) {
+        try { await entersState(conn, VoiceConnectionStatus.Ready, 15000); }
+        catch(e){ console.error('conn not ready, state', conn.state.status, 'rejoining', joinTry+1);
+          try{ conn.destroy(); }catch(err){}
+          await new Promise(r=>setTimeout(r,1000));
+          conn = joinVoiceChannel({ channelId: vc.id, guildId: msg.guild.id, adapterCreator: msg.guild.voiceAdapterCreator, selfDeaf:false, selfMute:false });
+          conn.on('error',e=>console.error('conn error',e)); conn.on('stateChange',(o,n)=>console.log('conn',o.status,'->',n.status));
+          conn.subscribe(q.player); }
+      }
+      if (conn.state.status!==VoiceConnectionStatus.Ready) {
+        q.songs = q.songs.filter(s=>s!==song);
+        return msg.channel.send('Voice channel se connect nahi ho pa raha 😭 Ek baar phir `!play` try karo, ya mujhe voice channel se disconnect karke dobara bulao.');
+      }
       if (!q.playing) playNext(msg.guild, msg.channel); else msg.channel.send(`Added to queue: **${song.title}** 🎶`);
       return;
     }
